@@ -44,9 +44,10 @@ jobs:
        github.event.workflow_run.event == 'pull_request' &&
        github.event.workflow_run.conclusion == 'success')
       )
-    # if を通った起動だけを同じ head SHA で直列にし、待っている有効な起動を最新の 1 つだけ残す。
+    # 別の head のマージで、base の確認とマージの間に base が動かないようにする。
+    # 待機中に置き換わった head を見直すには、次のチェック完了や bot の rebase が必要。
     concurrency:
-      group: dependabot-automerge-${{ github.event.workflow_run.head_sha || github.run_id }}
+      group: dependabot-automerge
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 20 # 既定の 360 分だと、止まったときに runner を 6 時間ふさぐ
@@ -68,6 +69,7 @@ jobs:
           try_merge() {
           local SHA=$1 pr NUMBER AUTHOR TITLE checks n attempt total pending broken skipped out
           local unready skipped_runs run_id run_api run
+          local base_ref base_endpoint base_sha comparison current_base
           # workflow_run.pull_requests は空で来ることがあるので head SHA から引き直す。
           pr=$(gh api "repos/$GH_REPO/commits/$SHA/pulls" \
                  --jq '[.[] | select(.state == "open")][0] // empty') \
@@ -251,7 +253,30 @@ jobs:
             return 0
           fi
 
+          # PR の base.sha は base ブランチが進んでも古いままなので、ブランチの先端を読む。
+          # base の先端が head の祖先なら、マージ後の内容は CI が確認した head と同じになる。
+          # base に追いついていない Renovate の PR は、次の rebase と CI の後に拾う。
+          base_ref=$(jq -r '.base.ref | strings | split("/") | map(@uri) | join("/")' <<<"$pr") || base_ref=""
+          base_endpoint="repos/$GH_REPO/git/ref/heads/$base_ref"
+          if [ -z "$base_ref" ] ||
+             ! base_sha=$(gh api "$base_endpoint" --jq '.object.sha') ||
+             [[ ! "$base_sha" =~ ^[0-9a-fA-F]{40}$ ]] ||
+             ! comparison=$(gh api "repos/$GH_REPO/compare/$base_sha...$SHA?per_page=1" --jq '.status') ||
+             [ "$comparison" != ahead ]; then
+            echo "::notice::#$NUMBER の head に base の先端が取り込まれていることを確認できない -> マージしない"
+            return 0
+          fi
+
+          # 比較の間に base が更新された場合は、次の起動で見直す。
+          if ! current_base=$(gh api "$base_endpoint" --jq '.object.sha') ||
+             [ "$current_base" != "$base_sha" ]; then
+            echo "::notice::#$NUMBER の現在の base の先端が比較時の SHA と一致することを確認できない -> マージしない"
+            return 0
+          fi
+
           # --match-head-commit で「チェックが通ったのと同じコミット」以外へのマージを拒否する。
+          # このオプションは head のみを固定するため、手動マージなどによる base の更新は
+          # 直前の取得とマージの間に起こりうる。
           # チェック完了後に dependabot が追加 push（rebase 等）していた場合、未検証の HEAD を
           # 取り込まずにここで失敗する。--auto は使わない（上のコメント参照）。
           # マージ自体の失敗（他の PR が先に入ったことによる競合、チェック完了後の
