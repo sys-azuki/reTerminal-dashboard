@@ -85,7 +85,8 @@ if not image_url:
 # Step3: 日本語Wikipediaで豆知識を取得
 trivia = ''
 try:
-    search_q = title_ja.split('、')[0].split('の')[0]  # 最初のキーワードで検索
+    # 最初のキーワードで検索。「。」でも切らないと次の文まで検索語に入り、検索が 0 件になる
+    search_q = re.split('[、。]', title_ja)[0].split('の')[0]
     search_url = f'https://ja.wikipedia.org/w/api.php?action=query&format=json&list=search&srsearch={urllib.parse.quote(search_q)}&srlimit=1&origin=*'
     search_data = fetch_json(search_url)
     results = search_data.get('query', {}).get('search', [])
