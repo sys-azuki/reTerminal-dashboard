@@ -22,6 +22,12 @@ on: # zizmor: ignore[dangerous-triggers]
     workflows:
       - 'Actions Security Audit (zizmor)'
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      digest_head:
+        description: 7 日待った依存更新の head SHA
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -42,7 +48,8 @@ jobs:
       !vars.HOSTED_RUNNER && (
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.event == 'pull_request' &&
-       github.event.workflow_run.conclusion == 'success')
+       github.event.workflow_run.conclusion == 'success') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
       )
     # 別の head のマージで、base の確認とマージの間に base が動かないようにする。
     # 待機中に置き換わった head を見直すには、次のチェック完了や bot の rebase が必要。
@@ -60,14 +67,18 @@ jobs:
           # GH_REPO を明示しないと `fatal: not a git repository` で全部失敗する。
           GH_REPO: ${{ github.repository }}
           EVENT_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || '' }}
+          DIGEST_HEAD: ${{ inputs.digest_head }}
           REQUIRED_CHECKS: "[]"
         run: |
           set -euo pipefail
 
           MERGED=""
+          # digest だけの更新は Renovate から公開日が見えず、minimumReleaseAge の待ちが効かない。
+          # 代わりにここで、PR の作成・本文の書き換えからこの日数を待つ（待つ日数はこの 1 か所）。
+          DIGEST_WAIT_DAYS=7
           # 1 つの PR（head の SHA）を見て、緑ならマージする。止めるときは return 0
           try_merge() {
-          local SHA=$1 pr NUMBER AUTHOR TITLE checks n attempt total pending broken skipped out
+          local SHA=$1 pr NUMBER AUTHOR TITLE checks n attempt total pending broken skipped out times wait_days
           local unready skipped_runs run_id run_api run
           local base_ref base_endpoint base_sha comparison current_base
           # workflow_run.pull_requests は空で来ることがあるので head SHA から引き直す。
@@ -89,8 +100,9 @@ jobs:
             return 0
           fi
 
-          pr_is_small() {
-            jq -e '
+          # $1 = small: 小さい更新だけか / digest: digest → digest の更新を含むか
+          pr_reads() {
+            jq -e --arg ask "$1" '
               def trim: gsub("\\A\\s+|\\s+\\z"; "");
               def digest: test("^[0-9a-f]{7,40}$"; "i");
               def version_numbers: [scan("[0-9]+")] | .[:2];
@@ -107,10 +119,16 @@ jobs:
                 "(?:[0-9a-f]{7,40}|v?[0-9]+(?:\\.[0-9]+)*(?:[-+][\\w.+-]+)?)" as $version
                 | [capture("\\bfrom\\s+`?(?<old>" + $version + ")`?\\s+to\\s+`?(?<new>"
                            + $version + ")`?(?=\\s|\\z|\\.(?=\\s|\\z))"; "ig")];
+              def digest_change: (.old | digest) and (.new | digest);
+              # リリースノートやコメントを除いてから、概要と依存ごとの更新行を読む。
+              def dependabot_lines:
+                gsub("<details\\b[\\s\\S]*?</details\\s*>|<!--[\\s\\S]*?-->"; "i") | trim | split("\n");
+              def dependabot_has_digest($title; $body):
+                ($body | dependabot_lines) as $lines
+                | any(($title, ($lines[0] // ""), ($lines[] | select(test("^Updates\\s"; "i")))) | from_to[];
+                      digest_change);
               def dependabot_is_small($title; $body):
-                # リリースノートやコメントを除いてから、概要と依存ごとの更新行を読む。
-                ($body | gsub("<details\\b[\\s\\S]*?</details\\s*>|<!--[\\s\\S]*?-->"; "i")
-                       | trim | split("\n")) as $lines
+                ($body | dependabot_lines) as $lines
                 | [$lines[] | select(test("^Updates\\s"; "i")) | from_to] as $updates
                 | [$title, ($lines[0] // "")] as $headings
                 | [$headings[] | capture("\\bgroup\\b.*?\\bwith\\s+(?<count>[0-9]+)\\s+updates?\\b"; "i")
@@ -123,11 +141,12 @@ jobs:
 
               def cells:
                 trim | gsub("^\\||\\|$"; "") | split("(?<!\\\\)\\|"; "") | map(trim);
-              def change_cell_is_small:
+              def change_pair:
                 gsub("\\]\\(.*?\\)$"; "]")
                 | if startswith("[") and endswith("]") then .[1:-1] else . end
-                | any(capture("^`(?<old>[^`]+)`\\s*(?:→|->)\\s*`(?<new>[^`]+)`$");
-                      change_is_small((.old | trim); (.new | trim)));
+                | capture("^`(?<old>[^`]+)`\\s*(?:→|->)\\s*`(?<new>[^`]+)`$")
+                | {old: (.old | trim), new: (.new | trim)};
+              def change_cell_is_small: any(change_pair; change_is_small(.old; .new));
               def table_is_small:
                 .[0] as $columns
                 | ($columns | map(ascii_downcase) | indices(["change"])) as $change
@@ -138,28 +157,70 @@ jobs:
                   and all(.[2:][];
                     length == ($columns | length)
                     and (.[$change[0]] | change_cell_is_small));
+              def renovate_tables:
+                split("(?:\\A|(?<=\n))(?:---|### Release Notes)[[:blank:]\\r]*(?=\n|\\z)"; "i") | .[0]
+                | [scan("(?:\\A|(?<=\n))[[:blank:]]*\\|[^\n]*(?:\n[[:blank:]]*\\|[^\n]*)*")
+                   | split("\n") | map(cells)
+                   | select(.[0] | map(ascii_downcase) | any(. == "package" or . == "change"))];
+              # Update 列が digest の行か、Change 列が digest → digest の行（初回の固定 pinDigest は入らない）
+              def row_has_digest($columns):
+                . as $row
+                | ($columns | map(ascii_downcase)) as $names
+                | any($names | indices(["update"])[];
+                      ($row[.] // "") | gsub("`"; "") | ascii_downcase == "digest")
+                  or any($names | indices(["change"])[] | ($row[.] // "") | change_pair; digest_change);
+              def renovate_has_digest($body):
+                any($body | renovate_tables[]; .[0] as $columns | any(.[2:][]; row_has_digest($columns)));
               def renovate_is_small($title; $body; $labels):
                 ($title | test("\\(major\\)|\\bto v[0-9]+\\b(?![.\\w-])"; "i") | not)
                 and all($labels[]; .name | test("major$"; "i") | not)
                 and (
-                  $body | split("(?:\\A|(?<=\n))(?:---|### Release Notes)[[:blank:]\\r]*(?=\n|\\z)"; "i") | .[0]
                   # 表の Change 列を全行読む。Update 列があっても版の組で判定する。
-                  | [scan("(?:\\A|(?<=\n))[[:blank:]]*\\|[^\n]*(?:\n[[:blank:]]*\\|[^\n]*)*")
-                     | split("\n") | map(cells)
-                     | select(.[0] | map(ascii_downcase) | any(. == "package" or . == "change"))]
-                  | length > 0 and all(.[]; table_is_small)
+                  $body | renovate_tables | length > 0 and all(.[]; table_is_small)
                 );
 
               (.body // "") as $body
-              | if .user.login == "dependabot[bot]" then dependabot_is_small(.title; $body)
+              | if $ask == "digest" then
+                  if .user.login == "dependabot[bot]" then dependabot_has_digest(.title; $body)
+                  else renovate_has_digest($body)
+                  end
+                elif .user.login == "dependabot[bot]" then dependabot_is_small(.title; $body)
                 else renovate_is_small(.title; $body; .labels // [])
                 end
-            ' <<<"$1" >/dev/null
+            ' <<<"$2" >/dev/null
           }
+          pr_is_small() { pr_reads small "$1"; }
 
           # 人が見る更新は run を赤くせず、watchdog の失敗通知を増やさない。
           if ! pr_is_small "$pr"; then
             echo "major 更新を含むか、版を読めない -> マージしない（人が見る）"
+            return 0
+          fi
+
+          # digest → digest の更新を含む PR は、作成と本文の最後の書き換えの遅い方から DIGEST_WAIT_DAYS 日待つ。
+          # digest が新しいものに差し替わると Renovate が本文を書き換えるので、待ちは数え直しになる。
+          # どちらの時刻も GitHub が打つ（上流が偽れる commit の日付は使わない）。REST には本文の書き換えの
+          # 時刻が無いので GraphQL で読む。取れない・読めないときはマージしない。
+          # 待っている間は run を赤くしない（次の起動で数え直す）。
+          if pr_reads digest "$pr"; then
+            if ! times=$(gh api graphql -F owner="${GH_REPO%%/*}" -F name="${GH_REPO#*/}" -F number="$NUMBER" \
+                           -f query='query($owner: String!, $name: String!, $number: Int!) {
+                             repository(owner: $owner, name: $name) {
+                               pullRequest(number: $number) { createdAt lastEditedAt }
+                             }
+                           }' --jq '.data.repository.pullRequest') ||
+               ! wait_days=$(jq -er --argjson now "$(date +%s)" --argjson days "$DIGEST_WAIT_DAYS" '
+                   [(.createdAt | fromdateiso8601), (.lastEditedAt | values | fromdateiso8601)] | max
+                   | ($days * 86400 - ($now - .)) / 86400 | if . > 0 then ceil else 0 end
+                 ' <<<"$times"); then
+              echo "::notice::#$NUMBER は digest の更新だが、PR の作成・本文の書き換えの時刻を読めない -> マージしない"
+              return 0
+            fi
+            if [ "$wait_days" -gt 0 ]; then
+              echo "#$NUMBER digest の更新: あと $wait_days 日待つ"
+              return 0
+            fi
+          elif [ -n "${DIGEST_HEAD:-}" ]; then
             return 0
           fi
 
@@ -292,7 +353,12 @@ jobs:
           echo "#$NUMBER をマージした"
           }
 
-          if [ -n "$EVENT_SHA" ]; then try_merge "$EVENT_SHA"; fi
+          if [ -n "${DIGEST_HEAD:-}" ]; then
+            [[ "$DIGEST_HEAD" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            try_merge "$DIGEST_HEAD"
+          elif [ -n "$EVENT_SHA" ]; then
+            try_merge "$EVENT_SHA"
+          fi
           if [ -n "$MERGED" ]; then echo "merged=true" >> "$GITHUB_OUTPUT"; fi
 
       # 【GITHUB_TOKEN のマージは push イベントを起こさない】ので、このマージでは main の
