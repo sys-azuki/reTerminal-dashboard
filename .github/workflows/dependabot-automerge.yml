@@ -80,7 +80,7 @@ jobs:
           try_merge() {
           local SHA=$1 pr NUMBER AUTHOR TITLE checks n attempt total pending broken skipped out times wait_days
           local unready skipped_runs run_id run_api run
-          local base_ref base_endpoint base_sha comparison current_base
+          local base_ref base_endpoint base_sha comparison current_base commits reason
           # workflow_run.pull_requests は空で来ることがあるので head SHA から引き直す。
           pr=$(gh api "repos/$GH_REPO/commits/$SHA/pulls" \
                  --jq '[.[] | select(.state == "open")][0] // empty') \
@@ -311,6 +311,28 @@ jobs:
           fi
           if [ "$broken" -ne 0 ]; then
             echo "赤いチェックがある -> マージしない"
+            return 0
+          fi
+
+          # PR の作成者が bot でも、書き込める人は bot のブランチへコミットを積める。全コミットが同じ bot のものか確かめる。
+          # author は git で偽れるので、GitHub 上で作られ（committer が web-flow）署名が検証済みであることも求める。
+          # この API は 250 件までしか返さず、達したときは続きがあるか分からないので止める。
+          # 一覧の最後が $SHA なら、この後の追加 push は --match-head-commit が拒否する。
+          if ! commits=$(gh api --paginate "repos/$GH_REPO/pulls/$NUMBER/commits?per_page=100" \
+                           --jq '[.[] | {sha, author: .author.login, committer: .committer.login,
+                                         verified: .commit.verification.verified}]' | jq -cs 'add // []') ||
+             ! reason=$(jq -r --arg bot "$AUTHOR" --arg sha "$SHA" '
+                 [.[] | select(.author != $bot or .committer != "web-flow" or .verified != true) | .sha] as $others
+                 | if length == 0 then "コミットが 0 件"
+                   elif length >= 250 then "コミットが API の上限（250 件）に達した"
+                   elif .[-1].sha != $sha then "コミットの一覧の最後が検査した head と違う"
+                   elif ($others | length) > 0 then "\($bot) の署名済みと確認できないコミットがある（\($others[0]) など \($others | length) 件）"
+                   else "" end
+               ' <<<"$commits"); then
+            reason="コミットの一覧を取得できない"
+          fi
+          if [ -n "$reason" ]; then
+            echo "::notice::#$NUMBER は$reason -> マージしない"
             return 0
           fi
 
